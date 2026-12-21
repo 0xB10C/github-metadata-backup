@@ -133,6 +133,12 @@ impl FakeGitHub {
         state.rate_limit_reset = reset;
     }
 
+    /// Updates `updated` right now, as soon as the timeline of `fetched` is
+    /// requested.
+    pub fn update_when_fetched(&self, fetched: u64, updated: u64) {
+        self.state().updates.insert(fetched, updated);
+    }
+
     /// The query parameters of each request to exactly `path`.
     pub async fn queries(&self, path: &str) -> Vec<HashMap<String, String>> {
         self.server

@@ -282,17 +282,25 @@ async fn get_issue_page(
     repo: String,
     attempt: u8,
 ) -> octocrab::Result<Page<octocrab::models::issues::Issue>> {
-    let mut sort = params::issues::Sort::Created;
-    // if we have a since DateTime, sort by when the Issue was last updated
-    if since.is_some() {
-        sort = params::issues::Sort::Updated;
-    }
+    // A full backup lists everything, oldest first. An incremental one lists
+    // what was updated since, most recently updated first: an issue updated
+    // while the backup runs then moves to the front of the list, and pushes
+    // the ones behind it back a place. That can only list an issue twice. In
+    // the oldest-first order, the updated issue moves to the end, pulling the
+    // ones behind it forward, and the first one of each page still to come
+    // slips onto the page before, already read. That issue would be skipped,
+    // and missing from every later backup too, as it was last updated before
+    // this one started.
+    let (sort, direction) = match since {
+        None => (params::issues::Sort::Created, params::Direction::Ascending),
+        Some(_) => (params::issues::Sort::Updated, params::Direction::Descending),
+    };
 
     match octocrab::instance()
         .issues(&owner, &repo)
         .list()
         .per_page(100)
-        .direction(params::Direction::Ascending)
+        .direction(direction)
         .sort(sort)
         // for some reason, the GitHub API doesn't return anything
         // if you give it 1970-01-01 00:00:00 UTC, so give it 1970-01-02.
@@ -1050,7 +1058,7 @@ mod tests {
                     query(&[
                         ("per_page", "100"),
                         ("page", "2"),
-                        ("direction", "asc"),
+                        ("direction", "desc"),
                         ("sort", "updated"),
                         ("state", "all"),
                         ("since", "2020-01-01T00:00:00Z"),
@@ -1517,6 +1525,74 @@ mod tests {
                 written.push(i.issue.number);
             }
             assert_eq!(written, vec![1, 2]);
+        }
+    }
+
+    mod while_people_use_github {
+        use super::*;
+        use crate::fake_github::*;
+
+        async fn backup(state: Option<BackupState<'static>>) -> Vec<u64> {
+            let (sender, mut receiver) = mpsc::channel(1000);
+            get_issues_and_pulls(sender, state, OWNER.to_string(), REPO.to_string())
+                .await
+                .unwrap();
+            let mut numbers = vec![];
+            while let Ok(EntryWithMetadata::Issue(i)) = receiver.try_recv() {
+                numbers.push(i.issue.number);
+            }
+            numbers.sort();
+            numbers.dedup();
+            numbers
+        }
+
+        fn since(last_backup: DateTime<Utc>) -> Option<BackupState<'static>> {
+            Some(BackupState {
+                version: STATE_VERSION,
+                last_backup,
+                failed_issues: Cow::Borrowed(&[]),
+                failed_pulls: Cow::Borrowed(&[]),
+            })
+        }
+
+        /// Whatever is updated while an incremental backup runs, every issue
+        /// is backed up as it was last updated: the ones updated before the
+        /// backup started by that backup, and the one updated while it ran
+        /// by the next.
+        #[tokio::test]
+        async fn an_update_during_an_incremental_backup_skips_no_issue() {
+            // When the first issue is fetched, the second is updated. 1 is
+            // the oldest update and 150 the newest, and 100 per page.
+            for (fetched, updated) in [
+                (1, 1),
+                (1, 150),
+                (150, 150),
+                (150, 1),
+                (100, 101),
+                (101, 100),
+                (50, 120),
+                (120, 50),
+            ] {
+                let github = FakeGitHub::start().await;
+                github.add_issues(1..=150);
+                github.update_when_fetched(fetched, updated);
+
+                // All 150 were updated since the last backup.
+                let start = Utc::now();
+                let first = backup(since(epoch())).await;
+                let next = backup(since(start)).await;
+
+                let not_updated: Vec<u64> = (1..=150).filter(|n| *n != updated).collect();
+                assert!(
+                    not_updated.iter().all(|n| first.contains(n)),
+                    "#{fetched} updating #{updated} skipped {:?}",
+                    not_updated
+                        .iter()
+                        .filter(|n| !first.contains(n))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(next, vec![updated], "#{fetched} updating #{updated}");
+            }
         }
     }
 }
