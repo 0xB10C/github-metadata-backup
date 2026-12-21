@@ -165,7 +165,9 @@ impl PullWithMetadata {
 pub struct BackupState<'a> {
     /// Version of the BackupState
     pub version: u32,
-    /// UTC Unix timestamp when the last backup was completed.
+    /// When the last backup started, in UTC. Issues and PRs updated after
+    /// this are fetched on the next run, including those updated while the
+    /// last backup was running.
     pub last_backup: DateTime<Utc>,
     // Both failed lists default to empty, because state version 1 files
     // don't have them.
