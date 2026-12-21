@@ -44,6 +44,18 @@ Options:
 The log-level can be controlled with the `RUST_LOG` environment variable. By
 default, it's `RUST_LOG=info`.
 
+The tool exits with one of these codes:
+
+| Code | Meaning |
+|------|---------|
+| 0 | The backup is complete. |
+| 1 | The `issues` or `pulls` directory could not be created. |
+| 2 | The GitHub API client could not be set up. |
+| 3 | GitHub's API failed. Either the issues and pull requests could not be listed, or some of them could not be fetched. Those are retried on the next run. |
+| 4 | No personal access token was given, or its file could not be read. |
+| 5 | An internal error. |
+| 6 | An issue, pull request or the `state.json` file could not be written. |
+
 ## Example
 
 To backup the metadata from the `bitcoin/bitcoin` repository to the `bitcoin-bitcoin`
