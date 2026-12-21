@@ -671,32 +671,21 @@ fn personal_access_token(args: Args) -> Option<String> {
     None
 }
 
-fn print_failed_issues_pulls_warning(failed_issues: &[u64], failed_pulls: &[u64]) {
-    warn!(
-        "Failed to fetch {failed_issues_label}{failed_issues_list}\
-		     {conjunction}{failed_pulls_label}{failed_pulls_list}",
-        failed_issues_label = if !failed_issues.is_empty() {
-            "issues "
-        } else {
-            ""
-        },
-        failed_issues_list = failed_issues
-            .iter()
-            .map(|pull_id| pull_id.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        conjunction = if !failed_issues.is_empty() && !failed_pulls.is_empty() {
-            " and "
-        } else {
-            ""
-        },
-        failed_pulls_label = if !failed_pulls.is_empty() { "PRs " } else { "" },
-        failed_pulls_list = failed_pulls
-            .into_iter()
-            .map(|pull_id| pull_id.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+/// Names the issues and PRs that could not be fetched, as in "Failed to fetch
+/// issues 1, 2 and PRs 3".
+fn failed_issues_pulls_message(failed_issues: &[u64], failed_pulls: &[u64]) -> String {
+    let list = |label: &str, numbers: &[u64]| {
+        let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
+        format!("{label} {}", numbers.join(", "))
+    };
+    let mut failed = vec![];
+    if !failed_issues.is_empty() {
+        failed.push(list("issues", failed_issues));
+    }
+    if !failed_pulls.is_empty() {
+        failed.push(list("PRs", failed_pulls));
+    }
+    format!("Failed to fetch {}", failed.join(" and "))
 }
 
 #[tokio::main]
@@ -817,7 +806,10 @@ async fn main() -> ExitCode {
             } else if !failed_issues.is_empty() || !failed_pulls.is_empty() {
                 // There were errors fetching at least some issues or
                 // PRs, exit with `API_ERROR`:
-                print_failed_issues_pulls_warning(&failed_issues, &failed_pulls);
+                warn!(
+                    "{}",
+                    failed_issues_pulls_message(&failed_issues, &failed_pulls)
+                );
                 ExitCode::from(EXIT_API_ERROR)
             } else {
                 ExitCode::SUCCESS
@@ -835,7 +827,10 @@ async fn main() -> ExitCode {
             if !failed_issues.is_empty() || !failed_pulls.is_empty() {
                 // There were errors fetching at least some issues or
                 // PRs, exit with `API_ERROR`:
-                print_failed_issues_pulls_warning(&failed_issues, &failed_pulls);
+                warn!(
+                    "{}",
+                    failed_issues_pulls_message(&failed_issues, &failed_pulls)
+                );
                 ExitCode::from(EXIT_API_ERROR)
             } else {
                 info!("No updated issues or pull requests to save.");
@@ -1307,5 +1302,21 @@ mod tests {
             );
             assert_eq!(personal_access_token(args(None, None)), None);
         }
+    }
+
+    #[test]
+    fn the_warning_names_what_failed() {
+        assert_eq!(
+            failed_issues_pulls_message(&[1, 2], &[3]),
+            "Failed to fetch issues 1, 2 and PRs 3"
+        );
+        assert_eq!(
+            failed_issues_pulls_message(&[4], &[]),
+            "Failed to fetch issues 4"
+        );
+        assert_eq!(
+            failed_issues_pulls_message(&[], &[5, 6]),
+            "Failed to fetch PRs 5, 6"
+        );
     }
 }
