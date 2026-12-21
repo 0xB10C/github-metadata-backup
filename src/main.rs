@@ -50,11 +50,16 @@ async fn wait_on_ratelimit() {
     let gh = octocrab::instance();
 
     loop {
-        let ratelimit = gh
-            .ratelimit()
-            .get()
-            .await
-            .expect("could not get ratelimit info");
+        // This runs after a request to GitHub failed, so this one can fail
+        // too. Then go on with the retry: should it fail as well, the issue
+        // or PR is recorded as failed and retried on the next run.
+        let ratelimit = match gh.ratelimit().get().await {
+            Ok(ratelimit) => ratelimit,
+            Err(e) => {
+                warn!("Could not get the GitHub rate-limit, not waiting: {}", e);
+                return;
+            }
+        };
         let remaining = ratelimit.resources.core.remaining;
 
         if remaining > 0 {
@@ -1491,6 +1496,27 @@ mod tests {
             github.set_rate_limit(vec![0], unix_now() - 10);
             wait_at_most(10).await;
             assert_eq!(github.count("/rate_limit").await, 2);
+        }
+
+        #[tokio::test]
+        async fn a_failed_rate_limit_request_does_not_end_the_backup() {
+            // GitHub has trouble: a request fails, and so does the look at
+            // the rate limit before it is retried.
+            let github = FakeGitHub::start().await;
+            github.add_issues([1, 2]);
+            github.fail(timeline_path(1), 1);
+            github.fail("/rate_limit", 1);
+
+            let (sender, mut receiver) = mpsc::channel(10);
+            let result = get_issues_and_pulls(sender, None, OWNER.to_string(), REPO.to_string())
+                .await
+                .unwrap();
+            assert!(result.failed_issues.is_empty());
+            let mut written = vec![];
+            while let Ok(EntryWithMetadata::Issue(i)) = receiver.try_recv() {
+                written.push(i.issue.number);
+            }
+            assert_eq!(written, vec![1, 2]);
         }
     }
 }
