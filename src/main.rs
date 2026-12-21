@@ -436,6 +436,8 @@ async fn get_issue(
 struct FetchResult {
     failed_issues: Vec<u64>,
     failed_pulls: Vec<u64>,
+    /// Whether the failed issues or PRs differ from the last run's.
+    failed_changed: bool,
 }
 
 enum EntryType {
@@ -461,10 +463,20 @@ struct FetchCounts {
     failed_pulls: Vec<u64>,
 }
 
+/// Whether GitHub answered that an issue or PR isn't there (404) or was
+/// deleted (410). Retrying it won't help.
+fn is_gone(e: &octocrab::Error) -> bool {
+    matches!(e, octocrab::Error::GitHub { source, .. }
+        if matches!(source.status_code.as_u16(), 404 | 410))
+}
+
 /// Fetches one issue or PR with its metadata and sends it to the writer, or
-/// records it as failed.
+/// records it as failed. An issue or PR that failed on the last run as well
+/// (`is_retry`) is not recorded again if GitHub says it is gone: by now, that
+/// is not GitHub catching up on one it just created.
 async fn fetch_entry(
     entry: EntryType,
+    is_retry: bool,
     sender: &mpsc::Sender<EntryWithMetadata>,
     owner: &str,
     repo: &str,
@@ -477,6 +489,9 @@ async fn fetch_entry(
                     sender.send(issue).await.unwrap();
                     counts.loaded_issues += 1;
                 }
+                Err(e) if is_retry && is_gone(&e) => {
+                    warn!("Issue #{} is gone, not retrying it: {}", issue_number, e);
+                }
                 Err(e) => {
                     error!("Could not get issue #{}: {}", issue_number, e);
                     counts.failed_issues.push(issue_number);
@@ -488,6 +503,12 @@ async fn fetch_entry(
                 Ok(pull) => {
                     sender.send(pull).await.unwrap();
                     counts.loaded_pulls += 1;
+                }
+                Err(e) if is_retry && is_gone(&e) => {
+                    warn!(
+                        "Pull-request #{} is gone, not retrying it: {}",
+                        pr_number, e
+                    );
                 }
                 Err(e) => {
                     error!("Could not get pull-request #{}: {}", pr_number, e);
@@ -541,7 +562,7 @@ async fn get_issues_and_pulls(
             } else {
                 EntryType::Pr(entry.number)
             };
-            fetch_entry(entry, &sender, &owner, &repo, &mut counts).await;
+            fetch_entry(entry, false, &sender, &owner, &repo, &mut counts).await;
         }
 
         if is_last_page {
@@ -560,7 +581,7 @@ async fn get_issues_and_pulls(
         // `insert` returns false for numbers already fetched this run, which
         // also drops duplicates from state files written by older versions.
         if fetched.insert(entry.number()) {
-            fetch_entry(entry, &sender, &owner, &repo, &mut counts).await;
+            fetch_entry(entry, true, &sender, &owner, &repo, &mut counts).await;
         }
     }
 
@@ -575,9 +596,16 @@ async fn get_issues_and_pulls(
         loaded_issues, loaded_pulls, owner, repo
     );
 
+    let failed_changed = last_backup_state
+        .as_ref()
+        .map_or(!failed_issues.is_empty() || !failed_pulls.is_empty(), |s| {
+            *s.failed_issues != failed_issues[..] || *s.failed_pulls != failed_pulls[..]
+        });
+
     Ok(FetchResult {
         failed_issues,
         failed_pulls,
+        failed_changed,
     })
 }
 
@@ -727,6 +755,7 @@ fn finish(
     let FetchResult {
         failed_issues,
         failed_pulls,
+        failed_changed,
     } = match fetched {
         Ok(result) => result,
         Err(e) => {
@@ -737,8 +766,9 @@ fn finish(
         }
     };
 
-    // Without anything written, there is no new state to write.
-    if written_anything {
+    // Without anything written, there is no new state to write, unless the
+    // issues and PRs to retry next time changed. Say one of them is gone.
+    if written_anything || failed_changed {
         if let Err(e) = write_backup_state(
             start_time,
             &failed_issues,
@@ -1135,6 +1165,7 @@ mod tests {
             }
             assert!(result.failed_issues.is_empty());
             assert!(result.failed_pulls.is_empty());
+            assert!(!result.failed_changed);
             // The issues come with the list, only pulls are fetched again.
             assert_eq!(github.count(&issue_path(1)).await, 0);
             assert_eq!(github.count(&pull_path(2)).await, 1);
@@ -1161,6 +1192,7 @@ mod tests {
             assert_eq!(numbers(&entries), vec![3, 4]);
             assert_eq!(result.failed_issues, vec![1]);
             assert_eq!(result.failed_pulls, vec![2]);
+            assert!(result.failed_changed);
         }
 
         #[tokio::test]
@@ -1180,12 +1212,35 @@ mod tests {
             assert_eq!(fetched, vec![1, 2, 3, 4]);
             assert!(result.failed_issues.is_empty());
             assert!(result.failed_pulls.is_empty());
+            assert!(result.failed_changed);
             for number in 1..=4 {
                 assert_eq!(github.count(&timeline_path(number)).await, 1, "#{number}");
             }
             // Issue 1 isn't in the list, so it is fetched on its own.
             assert_eq!(github.count(&issue_path(1)).await, 1);
             assert_eq!(github.count(&issue_path(3)).await, 0);
+        }
+
+        #[tokio::test]
+        async fn a_change_in_only_the_failed_issues_or_pulls_is_a_change() {
+            let github = FakeGitHub::start().await;
+            github.add_pulls([2]);
+            github.fail(pull_path(2), 2);
+            let (_, result) = backup(None).await;
+            assert!(result.failed_changed);
+
+            // #1 fails again, #2 is new.
+            github.add_issues([1]);
+            github.fail(timeline_path(1), 2);
+            github.fail(pull_path(2), 2);
+            let (_, result) = backup(state(epoch(), vec![1], vec![])).await;
+            assert!(result.failed_changed);
+
+            // #2 fails again, #1 is new.
+            github.fail(timeline_path(1), 2);
+            github.fail(pull_path(2), 2);
+            let (_, result) = backup(state(epoch(), vec![], vec![2])).await;
+            assert!(result.failed_changed);
         }
 
         #[tokio::test]
@@ -1200,6 +1255,7 @@ mod tests {
             assert!(entries.is_empty());
             assert_eq!(result.failed_issues, vec![1]);
             assert_eq!(result.failed_pulls, vec![2]);
+            assert!(!result.failed_changed);
         }
     }
 
@@ -1373,6 +1429,7 @@ mod tests {
             Ok(FetchResult {
                 failed_issues,
                 failed_pulls,
+                failed_changed: false,
             })
         }
 
@@ -1441,6 +1498,21 @@ mod tests {
                 assert_eq!(code, EXIT_API_ERROR);
                 assert!(state_in(&dir).is_none());
             }
+        }
+
+        #[test]
+        fn a_change_in_what_to_retry_is_written_though_nothing_else_is() {
+            let dir = TempDir::new().unwrap();
+            let fetched = Ok(FetchResult {
+                failed_issues: vec![],
+                failed_pulls: vec![2],
+                failed_changed: true,
+            });
+            let code = finish(fetched, false, start_time(), dir.path().into());
+            assert_eq!(code, EXIT_API_ERROR);
+            let state = state_in(&dir).unwrap();
+            assert!(state.failed_issues.is_empty());
+            assert_eq!(&*state.failed_pulls, &[2]);
         }
 
         #[test]
@@ -1633,6 +1705,67 @@ mod tests {
             let start = Utc::now();
             backup(since(epoch())).await;
             assert_eq!(backup(since(start)).await, vec![10]);
+        }
+    }
+
+    mod gone_from_the_repository {
+        use super::*;
+        use crate::fake_github::*;
+
+        async fn retry(
+            failed_issues: Vec<u64>,
+            failed_pulls: Vec<u64>,
+        ) -> (Vec<EntryWithMetadata>, FetchResult) {
+            let state = Some(BackupState {
+                version: STATE_VERSION,
+                last_backup: created_at(1000),
+                failed_issues: Cow::Owned(failed_issues),
+                failed_pulls: Cow::Owned(failed_pulls),
+            });
+            let (sender, mut receiver) = mpsc::channel(10);
+            let result = get_issues_and_pulls(sender, state, OWNER.to_string(), REPO.to_string())
+                .await
+                .unwrap();
+            let mut written = vec![];
+            while let Ok(entry) = receiver.try_recv() {
+                written.push(entry);
+            }
+            (written, result)
+        }
+
+        #[tokio::test]
+        async fn a_listed_issue_or_pull_that_is_not_found_is_retried_next_run() {
+            // GitHub can answer 404 for an issue or PR it just created, until
+            // it has caught up with itself.
+            let github = FakeGitHub::start().await;
+            github.add_issues([1]);
+            github.add_pulls([2]);
+            github.fail_with(timeline_path(1), 2, 404);
+            github.fail_with(pull_path(2), 2, 404);
+
+            let (sender, _receiver) = mpsc::channel(10);
+            let result = get_issues_and_pulls(sender, None, OWNER.to_string(), REPO.to_string())
+                .await
+                .unwrap();
+            assert_eq!(result.failed_issues, vec![1]);
+            assert_eq!(result.failed_pulls, vec![2]);
+        }
+
+        #[tokio::test]
+        async fn what_failed_last_run_and_was_deleted_since_is_not_retried_again() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1]);
+            github.add_pulls([2]);
+            github.delete(1);
+            github.delete(2);
+
+            // #3 never existed: GitHub answers 404 for it.
+            let (written, result) = retry(vec![1, 3], vec![2]).await;
+            assert!(written.is_empty());
+            assert_eq!(result.failed_issues, Vec::<u64>::new());
+            assert_eq!(result.failed_pulls, Vec::<u64>::new());
+            // So the state is written without them, though nothing else is.
+            assert!(result.failed_changed);
         }
     }
 }
