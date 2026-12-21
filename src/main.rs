@@ -30,7 +30,7 @@ const STATE_VERSION: u32 = 2;
 const EXIT_CREATING_DIRS: u8 = 1;
 const EXIT_CREATING_OCTOCRAB_INSTANCE: u8 = 2;
 const EXIT_API_ERROR: u8 = 3;
-const EXIT_WRITING: u8 = 3;
+const EXIT_WRITING: u8 = 6;
 const EXIT_NO_PAT: u8 = 4;
 const EXIT_INTERNAL_ERROR: u8 = 5;
 
@@ -1315,6 +1315,23 @@ mod tests {
             failed_issues_pulls_message(&[], &[5, 6]),
             "Failed to fetch PRs 5, 6"
         );
+    }
+
+    #[test]
+    fn every_exit_code_means_one_thing() {
+        let mut codes = vec![
+            EXIT_CREATING_DIRS,
+            EXIT_CREATING_OCTOCRAB_INSTANCE,
+            EXIT_API_ERROR,
+            EXIT_WRITING,
+            EXIT_NO_PAT,
+            EXIT_INTERNAL_ERROR,
+        ];
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), 6);
+        // 0 is success.
+        assert!(!codes.contains(&0));
     }
 
     mod finishing {
