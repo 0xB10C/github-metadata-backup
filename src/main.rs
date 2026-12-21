@@ -39,13 +39,15 @@ mod types;
 #[cfg(test)]
 mod fake_github;
 
+/// How long to wait for a rate limit that resets at Unix time `reset`, when
+/// it is `now`: until then, and two seconds longer to be sure. GitHub's clock
+/// and ours are a little apart, so the reset can be in the past by ours.
+fn seconds_until_reset(reset: u64, now: u64) -> u64 {
+    reset.saturating_sub(now) + 2
+}
+
 async fn wait_on_ratelimit() {
     let gh = octocrab::instance();
-    let now = SystemTime::now();
-    let unix_time = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("SystemTime before UNIX EPOCH!")
-        .as_secs();
 
     loop {
         let ratelimit = gh
@@ -60,14 +62,18 @@ async fn wait_on_ratelimit() {
         }
 
         let reset = ratelimit.resources.core.reset;
-        let reset_in = (reset - unix_time) + 2;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("SystemTime before UNIX EPOCH!")
+            .as_secs();
+        let reset_in = seconds_until_reset(reset, now);
 
         info!(
             "GitHub rate-limit hit (remaining={}): should reset in {} seconds (at {}).",
             remaining, reset_in, reset
         );
         info!("Waiting..");
-        sleep(Duration::from_secs(reset_in as u64)).await;
+        sleep(Duration::from_secs(reset_in)).await;
     }
     info!("Github rate-limiting has reset.");
 }
@@ -1428,6 +1434,63 @@ mod tests {
                 EXIT_API_ERROR
             );
             assert!(state_in(&dir).is_none());
+        }
+    }
+
+    mod rate_limit {
+        use super::*;
+        use crate::fake_github::*;
+
+        fn unix_now() -> u64 {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+
+        /// Waits on the rate limit, but fails the test instead of waiting for
+        /// longer than `seconds`.
+        async fn wait_at_most(seconds: u64) {
+            tokio::time::timeout(Duration::from_secs(seconds), wait_on_ratelimit())
+                .await
+                .expect("waited on the rate limit for too long")
+        }
+
+        #[test]
+        fn the_wait_ends_two_seconds_after_the_reset() {
+            assert_eq!(seconds_until_reset(1060, 1000), 62);
+            assert_eq!(seconds_until_reset(1000, 1000), 2);
+            assert_eq!(seconds_until_reset(1000, 1010), 2);
+            assert_eq!(seconds_until_reset(0, u64::MAX), 2);
+        }
+
+        #[tokio::test]
+        async fn requests_left_need_no_wait() {
+            let github = FakeGitHub::start().await;
+            github.set_rate_limit(vec![1], unix_now() + 3600);
+            wait_at_most(1).await;
+            assert_eq!(github.count("/rate_limit").await, 1);
+        }
+
+        #[tokio::test]
+        async fn no_requests_left_wait_until_the_reset() {
+            let github = FakeGitHub::start().await;
+            github.set_rate_limit(vec![0], unix_now() + 1);
+            let start = std::time::Instant::now();
+            wait_at_most(10).await;
+            // Until the reset, and two seconds longer to be sure.
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert_eq!(github.count("/rate_limit").await, 2);
+        }
+
+        #[tokio::test]
+        async fn a_reset_that_is_already_past_is_not_waited_for_long() {
+            // GitHub's clock and ours are a little apart, or the limit reset
+            // just now: GitHub says it resets at a time that already passed.
+            let github = FakeGitHub::start().await;
+            github.set_rate_limit(vec![0], unix_now() - 10);
+            wait_at_most(10).await;
+            assert_eq!(github.count("/rate_limit").await, 2);
         }
     }
 }

@@ -125,6 +125,14 @@ impl FakeGitHub {
         self.state().failures.insert(path.into(), times);
     }
 
+    /// Answers the next requests for the rate limit with these `remaining`,
+    /// then with 5000. The limit resets at Unix time `reset`.
+    pub fn set_rate_limit(&self, remaining: Vec<usize>, reset: u64) {
+        let mut state = self.state();
+        state.rate_limit_remaining = remaining;
+        state.rate_limit_reset = reset;
+    }
+
     /// The query parameters of each request to exactly `path`.
     pub async fn queries(&self, path: &str) -> Vec<HashMap<String, String>> {
         self.server
