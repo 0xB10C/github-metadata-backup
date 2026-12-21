@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use octocrab::service::middleware::retry::RetryConfig;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -30,8 +30,8 @@ struct State {
     entries: BTreeMap<u64, Entry>,
     timelines: HashMap<u64, Vec<Value>>,
     comments: HashMap<u64, Vec<Value>>,
-    /// How often requests to a path still fail with a GitHub error.
-    failures: HashMap<String, u32>,
+    /// How often requests to a path still fail, and with which status.
+    failures: HashMap<String, (u32, u16)>,
     /// When the timeline of the key is fetched, the issue or pull request of
     /// the value is updated: the backup is running while people use GitHub.
     updates: HashMap<u64, u64>,
@@ -40,6 +40,8 @@ struct State {
     rate_limit_reset: u64,
     /// How far GitHub's clock is ahead of ours, or behind if negative.
     clock_offset: Duration,
+    /// Deleted issues and pull requests, which GitHub answers with 410 Gone.
+    deleted: HashSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,13 +120,25 @@ impl FakeGitHub {
         self.state().timelines.insert(number, events);
     }
 
+    /// Deletes an issue or pull request.
+    pub fn delete(&self, number: u64) {
+        let mut state = self.state();
+        state.entries.remove(&number);
+        state.deleted.insert(number);
+    }
+
     pub fn set_comments(&self, number: u64, comments: Vec<Value>) {
         self.state().comments.insert(number, comments);
     }
 
     /// Makes the next `times` requests to `path` fail with a GitHub error.
     pub fn fail(&self, path: impl Into<String>, times: u32) {
-        self.state().failures.insert(path.into(), times);
+        self.fail_with(path, times, 500);
+    }
+
+    /// Makes the next `times` requests to `path` fail with `status`.
+    pub fn fail_with(&self, path: impl Into<String>, times: u32, status: u16) {
+        self.state().failures.insert(path.into(), (times, status));
     }
 
     /// Answers the next requests for the rate limit with these `remaining`,
@@ -236,10 +250,10 @@ impl Respond for Responder {
         let path = request.url.path().to_string();
         let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
 
-        if let Some(left) = state.failures.get_mut(&path) {
+        if let Some((left, status)) = state.failures.get_mut(&path) {
             if *left > 0 {
                 *left -= 1;
-                return ResponseTemplate::new(500)
+                return ResponseTemplate::new(*status)
                     .set_body_json(json!({"message": "fake GitHub error"}));
             }
         }
@@ -261,6 +275,13 @@ impl Respond for Responder {
             return not_found();
         };
         let parts: Vec<&str> = rest.split('/').collect();
+        if let ["issues" | "pulls", number, ..] = parts[..] {
+            let number: u64 = number.parse().unwrap();
+            if state.deleted.contains(&number) {
+                return ResponseTemplate::new(410)
+                    .set_body_json(json!({"message": "This issue was deleted"}));
+            }
+        }
         match parts[..] {
             ["issues"] => {
                 let mut entries: Vec<(u64, Entry)> =
