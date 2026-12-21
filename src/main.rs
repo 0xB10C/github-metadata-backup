@@ -8,6 +8,7 @@ use octocrab::Page;
 use octocrab::{models, params};
 use serde::Deserialize;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::prelude::*;
@@ -409,16 +410,75 @@ struct FetchResult {
     failed_pulls: Vec<u64>,
 }
 
+enum EntryType {
+    /// An issue number, with the issue itself if it was already fetched as
+    /// part of the issue list.
+    Issue(u64, Option<issues::Issue>),
+    Pr(u64),
+}
+
+impl EntryType {
+    fn number(&self) -> u64 {
+        match self {
+            EntryType::Issue(number, _) | EntryType::Pr(number) => *number,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FetchCounts {
+    loaded_issues: usize,
+    loaded_pulls: usize,
+    failed_issues: Vec<u64>,
+    failed_pulls: Vec<u64>,
+}
+
+/// Fetches one issue or PR with its metadata and sends it to the writer, or
+/// records it as failed.
+async fn fetch_entry(
+    entry: EntryType,
+    sender: &mpsc::Sender<EntryWithMetadata>,
+    owner: &str,
+    repo: &str,
+    counts: &mut FetchCounts,
+) {
+    match entry {
+        EntryType::Issue(issue_number, issue_opt) => {
+            match get_issue(issue_opt, issue_number, owner.to_string(), repo.to_string()).await {
+                Ok(issue) => {
+                    sender.send(issue).await.unwrap();
+                    counts.loaded_issues += 1;
+                }
+                Err(e) => {
+                    error!("Could not get issue #{}: {}", issue_number, e);
+                    counts.failed_issues.push(issue_number);
+                }
+            }
+        }
+        EntryType::Pr(pr_number) => {
+            match get_pull(pr_number, owner.to_string(), repo.to_string()).await {
+                Ok(pull) => {
+                    sender.send(pull).await.unwrap();
+                    counts.loaded_pulls += 1;
+                }
+                Err(e) => {
+                    error!("Could not get pull-request #{}: {}", pr_number, e);
+                    counts.failed_pulls.push(pr_number);
+                }
+            }
+        }
+    }
+}
+
 async fn get_issues_and_pulls(
     sender: mpsc::Sender<EntryWithMetadata>,
     last_backup_state: Option<BackupState<'_>>,
     owner: String,
     repo: String,
 ) -> Result<FetchResult, octocrab::Error> {
-    let mut loaded_issues: usize = 0;
-    let mut loaded_pulls: usize = 0;
-    let mut failed_issues: Vec<u64> = Vec::new();
-    let mut failed_pulls: Vec<u64> = Vec::new();
+    let mut counts = FetchCounts::default();
+    // Issue and PR numbers share one number space on GitHub.
+    let mut fetched: HashSet<u64> = HashSet::new();
     info!(
         "Start to load issues and pulls for {}:{} from GitHub",
         owner, repo
@@ -443,68 +503,43 @@ async fn get_issues_and_pulls(
             }
         };
 
-        enum EntryType {
-            Issue(u64, Option<issues::Issue>),
-            Pr(u64),
+        let is_last_page = page.next.is_none();
+        for entry in page.items {
+            fetched.insert(entry.number);
+            let entry = if entry.pull_request.is_none() {
+                EntryType::Issue(entry.number, Some(entry))
+            } else {
+                EntryType::Pr(entry.number)
+            };
+            fetch_entry(entry, &sender, &owner, &repo, &mut counts).await;
         }
 
-        for entry in page
-            .items
-            .into_iter()
-            .map(|entry| {
-                if entry.pull_request.is_none() {
-                    EntryType::Issue(entry.number, Some(entry))
-                } else {
-                    EntryType::Pr(entry.number)
-                }
-            })
-            .chain(
-                last_backup_state
-                    .as_ref()
-                    .map_or(&[][..], |s| &s.failed_issues)
-                    .iter()
-                    .map(|issue_number| EntryType::Issue(*issue_number, None)),
-            )
-            .chain(
-                last_backup_state
-                    .as_ref()
-                    .map_or(&[][..], |s| &s.failed_pulls)
-                    .iter()
-                    .map(|pr_number| EntryType::Pr(*pr_number)),
-            )
-        {
-            match entry {
-                EntryType::Issue(issue_number, issue_opt) => {
-                    match get_issue(issue_opt, issue_number, owner.clone(), repo.clone()).await {
-                        Ok(issue) => {
-                            sender.send(issue).await.unwrap();
-                            loaded_issues += 1;
-                        }
-                        Err(e) => {
-                            error!("Could not get issue #{}: {}", issue_number, e);
-                            failed_issues.push(issue_number);
-                        }
-                    }
-                }
-                EntryType::Pr(pr_number) => {
-                    match get_pull(pr_number, owner.clone(), repo.clone()).await {
-                        Ok(pull) => {
-                            sender.send(pull).await.unwrap();
-                            loaded_pulls += 1;
-                        }
-                        Err(e) => {
-                            error!("Could not get pull-request #{}: {}", pr_number, e);
-                            failed_pulls.push(pr_number);
-                        }
-                    }
-                }
-            }
-        }
-
-        if page.next.is_none() {
+        if is_last_page {
             break;
         }
     }
+
+    // Retry the issues and PRs that failed on the last run, once each. Skip the
+    // ones that were already fetched above because they were updated since.
+    let retries = last_backup_state.as_ref().map_or(Vec::new(), |s| {
+        let issues = s.failed_issues.iter().map(|n| EntryType::Issue(*n, None));
+        let pulls = s.failed_pulls.iter().map(|n| EntryType::Pr(*n));
+        issues.chain(pulls).collect()
+    });
+    for entry in retries {
+        // `insert` returns false for numbers already fetched this run, which
+        // also drops duplicates from state files written by older versions.
+        if fetched.insert(entry.number()) {
+            fetch_entry(entry, &sender, &owner, &repo, &mut counts).await;
+        }
+    }
+
+    let FetchCounts {
+        loaded_issues,
+        loaded_pulls,
+        failed_issues,
+        failed_pulls,
+    } = counts;
     info!(
         "Loaded {} issues and {} pulls from {}:{}",
         loaded_issues, loaded_pulls, owner, repo
