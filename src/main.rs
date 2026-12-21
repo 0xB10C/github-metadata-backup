@@ -26,6 +26,12 @@ const STATE_FILE: &str = "state.json";
 const MAX_PER_PAGE: u8 = 100;
 const START_PAGE: u32 = 1; // GitHub starts indexing at page 1
 const STATE_VERSION: u32 = 2;
+/// How long before the last backup started an incremental backup lists issues
+/// and PRs from. `last_backup` is by our clock, but GitHub compares it to
+/// `updated_at`, by its own. When GitHub's clock is behind ours, an update
+/// made just after the last backup started, after the issue or PR was backed
+/// up, would be before `last_backup` by GitHub's clock, and not listed again.
+const SINCE_OVERLAP_MINUTES: i64 = 10;
 
 const EXIT_CREATING_DIRS: u8 = 1;
 const EXIT_CREATING_OCTOCRAB_INSTANCE: u8 = 2;
@@ -508,7 +514,9 @@ async fn get_issues_and_pulls(
     for page_num in START_PAGE..u32::MAX {
         let page = match get_issue_page(
             page_num,
-            last_backup_state.as_ref().map(|s| s.last_backup),
+            last_backup_state
+                .as_ref()
+                .map(|s| s.last_backup - chrono::Duration::minutes(SINCE_OVERLAP_MINUTES)),
             owner.clone(),
             repo.clone(),
             0,
@@ -1593,6 +1601,21 @@ mod tests {
                 );
                 assert_eq!(next, vec![updated], "#{fetched} updating #{updated}");
             }
+        }
+
+        #[tokio::test]
+        async fn an_update_during_a_backup_is_in_the_next_one_when_clocks_are_apart() {
+            let github = FakeGitHub::start().await;
+            github.add_issues(1..=10);
+            // GitHub's clock is 30 seconds behind ours. #10 is updated right
+            // after the backup fetched it, a moment after the backup started
+            // by our clock, but 30 seconds before by GitHub's.
+            github.set_clock_offset(chrono::Duration::seconds(-30));
+            github.update_when_fetched(10, 10);
+
+            let start = Utc::now();
+            backup(since(epoch())).await;
+            assert_eq!(backup(since(start)).await, vec![10]);
         }
     }
 }
