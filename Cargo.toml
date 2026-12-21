@@ -21,3 +21,7 @@ serde = "1.0.163"
 serde_json = "1.0.96"
 
 tokio = { version = "1.28.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+wiremock = "0.6.5"

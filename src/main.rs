@@ -36,6 +36,9 @@ const EXIT_INTERNAL_ERROR: u8 = 5;
 
 mod types;
 
+#[cfg(test)]
+mod fake_github;
+
 async fn wait_on_ratelimit() {
     let gh = octocrab::instance();
     let now = SystemTime::now();
@@ -920,5 +923,389 @@ mod tests {
             serde_json::to_string(&parse_timeline_events(raw, 1)).unwrap(),
             serde_json::to_string(&typed).unwrap()
         );
+    }
+
+    mod against_a_fake_github {
+        use super::*;
+        use crate::fake_github::*;
+        use std::collections::HashMap;
+
+        fn owner() -> String {
+            OWNER.to_string()
+        }
+
+        fn repo() -> String {
+            REPO.to_string()
+        }
+
+        fn ids<T: serde::Serialize>(items: &[T]) -> Vec<u64> {
+            items
+                .iter()
+                .map(|i| serde_json::to_value(i).unwrap()["id"].as_u64().unwrap())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_timeline_is_read_page_by_page() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1]);
+            github.set_timeline(1, (0..250).map(event_json).collect());
+
+            let events = get_timeline(1, owner(), repo()).await.unwrap();
+            assert_eq!(ids(&events), (0..250).collect::<Vec<_>>());
+            assert_eq!(github.count(&timeline_path(1)).await, 3);
+        }
+
+        #[tokio::test]
+        async fn review_comments_are_read_page_by_page() {
+            let github = FakeGitHub::start().await;
+            github.add_pulls([1]);
+            github.set_comments(1, (0..150).map(comment_json).collect());
+
+            let comments = get_pull_comments(1, owner(), repo()).await.unwrap();
+            assert_eq!(ids(&comments), (0..150).collect::<Vec<_>>());
+            assert_eq!(github.count(&comments_path(1)).await, 2);
+        }
+
+        #[tokio::test]
+        async fn a_github_error_is_retried_once_after_checking_the_rate_limit() {
+            let github = FakeGitHub::start().await;
+            github.add_pulls([1]);
+            github.add_issues([2]);
+            let list_path = format!("/repos/{OWNER}/{REPO}/issues");
+
+            // One failure is retried, after a look at the rate limit.
+            github.fail(timeline_path(1), 1);
+            assert!(get_timeline_page(1, 1, owner(), repo(), 0).await.is_ok());
+            github.fail(comments_path(1), 1);
+            assert!(get_pull_comments_page(1, 1, owner(), repo(), 0)
+                .await
+                .is_ok());
+            github.fail(pull_path(1), 1);
+            assert!(get_pull_body(1, owner(), repo(), 0).await.is_ok());
+            github.fail(issue_path(2), 1);
+            assert!(fetch_issue(2, owner(), repo(), 0).await.is_ok());
+            github.fail(&list_path, 1);
+            assert!(get_issue_page(1, None, owner(), repo(), 0).await.is_ok());
+            assert_eq!(github.count("/rate_limit").await, 5);
+
+            // A second failure is returned.
+            github.fail(timeline_path(1), 2);
+            assert!(get_timeline_page(1, 1, owner(), repo(), 0).await.is_err());
+            github.fail(comments_path(1), 2);
+            assert!(get_pull_comments_page(1, 1, owner(), repo(), 0)
+                .await
+                .is_err());
+            github.fail(pull_path(1), 2);
+            assert!(get_pull_body(1, owner(), repo(), 0).await.is_err());
+            github.fail(issue_path(2), 2);
+            assert!(fetch_issue(2, owner(), repo(), 0).await.is_err());
+            github.fail(&list_path, 2);
+            assert!(get_issue_page(1, None, owner(), repo(), 0).await.is_err());
+            assert_eq!(github.count("/rate_limit").await, 10);
+
+            for path in [
+                timeline_path(1),
+                comments_path(1),
+                pull_path(1),
+                issue_path(2),
+            ] {
+                assert_eq!(github.count(&path).await, 4, "{path}");
+            }
+            assert_eq!(github.count(&list_path).await, 4);
+        }
+
+        #[tokio::test]
+        async fn a_full_backup_lists_everything_by_creation_and_an_incremental_one_by_update() {
+            let github = FakeGitHub::start().await;
+            let since = epoch();
+            get_issue_page(1, None, owner(), repo(), 0).await.unwrap();
+            get_issue_page(2, Some(since), owner(), repo(), 0)
+                .await
+                .unwrap();
+
+            let queries = github
+                .queries(&format!("/repos/{OWNER}/{REPO}/issues"))
+                .await;
+            let query = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            assert_eq!(
+                queries,
+                vec![
+                    query(&[
+                        ("per_page", "100"),
+                        ("page", "1"),
+                        ("direction", "asc"),
+                        ("sort", "created"),
+                        ("state", "all"),
+                        ("since", "1970-01-02T00:00:00Z"),
+                    ]),
+                    query(&[
+                        ("per_page", "100"),
+                        ("page", "2"),
+                        ("direction", "asc"),
+                        ("sort", "updated"),
+                        ("state", "all"),
+                        ("since", "2020-01-01T00:00:00Z"),
+                    ]),
+                ]
+            );
+        }
+
+        /// Runs `get_issues_and_pulls()` and returns what it sent to be
+        /// written, by number.
+        async fn backup(
+            state: Option<BackupState<'static>>,
+        ) -> (Vec<(u64, EntryWithMetadata)>, FetchResult) {
+            let (sender, mut receiver) = mpsc::channel(1000);
+            let result = get_issues_and_pulls(sender, state, owner(), repo())
+                .await
+                .unwrap();
+            let mut entries = vec![];
+            while let Ok(entry) = receiver.try_recv() {
+                let number = match &entry {
+                    EntryWithMetadata::Issue(i) => i.issue.number,
+                    EntryWithMetadata::Pull(p) => p.pull.number,
+                };
+                entries.push((number, entry));
+            }
+            (entries, result)
+        }
+
+        fn numbers(entries: &[(u64, EntryWithMetadata)]) -> Vec<u64> {
+            entries.iter().map(|(n, _)| *n).collect()
+        }
+
+        fn state(
+            last_backup: DateTime<Utc>,
+            failed_issues: Vec<u64>,
+            failed_pulls: Vec<u64>,
+        ) -> Option<BackupState<'static>> {
+            Some(BackupState {
+                version: STATE_VERSION,
+                last_backup,
+                failed_issues: Cow::Owned(failed_issues),
+                failed_pulls: Cow::Owned(failed_pulls),
+            })
+        }
+
+        #[tokio::test]
+        async fn issues_and_pulls_are_fetched_with_their_metadata() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1, 3]);
+            github.add_pulls([2]);
+            github.set_timeline(1, (0..3).map(event_json).collect());
+            github.set_timeline(2, (0..2).map(event_json).collect());
+            github.set_comments(2, (0..4).map(comment_json).collect());
+
+            let (entries, result) = backup(None).await;
+            assert_eq!(numbers(&entries), vec![1, 2, 3]);
+            match &entries[..] {
+                [(_, EntryWithMetadata::Issue(one)), (_, EntryWithMetadata::Pull(two)), (_, EntryWithMetadata::Issue(three))] =>
+                {
+                    assert_eq!(one.events.len(), 3);
+                    assert_eq!(two.events.len(), 2);
+                    assert_eq!(two.comments.len(), 4);
+                    assert_eq!(three.events.len(), 0);
+                }
+                _ => panic!("expected an issue, a pull and an issue"),
+            }
+            assert!(result.failed_issues.is_empty());
+            assert!(result.failed_pulls.is_empty());
+            // The issues come with the list, only pulls are fetched again.
+            assert_eq!(github.count(&issue_path(1)).await, 0);
+            assert_eq!(github.count(&pull_path(2)).await, 1);
+        }
+
+        #[tokio::test]
+        async fn every_page_of_the_issue_list_is_fetched() {
+            let github = FakeGitHub::start().await;
+            github.add_issues(1..=250);
+
+            let (entries, _) = backup(None).await;
+            assert_eq!(numbers(&entries), (1..=250).collect::<Vec<_>>());
+        }
+
+        #[tokio::test]
+        async fn what_fails_is_recorded_and_the_rest_is_fetched() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1, 3]);
+            github.add_pulls([2, 4]);
+            github.fail(timeline_path(1), 2);
+            github.fail(comments_path(2), 2);
+
+            let (entries, result) = backup(None).await;
+            assert_eq!(numbers(&entries), vec![3, 4]);
+            assert_eq!(result.failed_issues, vec![1]);
+            assert_eq!(result.failed_pulls, vec![2]);
+        }
+
+        #[tokio::test]
+        async fn what_failed_last_run_is_retried_once() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1, 3, 5]);
+            github.add_pulls([2, 4]);
+            // 3 and 4 were updated since the last backup, so they are listed.
+            let last_backup = created_at(100);
+            github.set_updated_at(3, created_at(101));
+            github.set_updated_at(4, created_at(102));
+
+            // 1 is in the state twice, as older versions could write it.
+            let (entries, result) = backup(state(last_backup, vec![1, 3, 1], vec![2, 4])).await;
+            let mut fetched = numbers(&entries);
+            fetched.sort();
+            assert_eq!(fetched, vec![1, 2, 3, 4]);
+            assert!(result.failed_issues.is_empty());
+            assert!(result.failed_pulls.is_empty());
+            for number in 1..=4 {
+                assert_eq!(github.count(&timeline_path(number)).await, 1, "#{number}");
+            }
+            // Issue 1 isn't in the list, so it is fetched on its own.
+            assert_eq!(github.count(&issue_path(1)).await, 1);
+            assert_eq!(github.count(&issue_path(3)).await, 0);
+        }
+
+        #[tokio::test]
+        async fn what_fails_again_stays_failed() {
+            let github = FakeGitHub::start().await;
+            github.add_issues([1]);
+            github.add_pulls([2]);
+            github.fail(timeline_path(1), 2);
+            github.fail(pull_path(2), 2);
+
+            let (entries, result) = backup(state(created_at(100), vec![1], vec![2])).await;
+            assert!(entries.is_empty());
+            assert_eq!(result.failed_issues, vec![1]);
+            assert_eq!(result.failed_pulls, vec![2]);
+        }
+    }
+
+    mod files {
+        use super::*;
+        use crate::fake_github::{issue_json, pull_json};
+        use tempfile::TempDir;
+
+        fn backup_dir() -> TempDir {
+            let dir = TempDir::new().unwrap();
+            fs::create_dir(dir.path().join("issues")).unwrap();
+            fs::create_dir(dir.path().join("pulls")).unwrap();
+            dir
+        }
+
+        fn read_json(path: PathBuf) -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        #[test]
+        fn issues_and_pulls_are_written_to_their_directories() {
+            let dir = backup_dir();
+            let issue = serde_json::from_value(issue_json(7, false, Utc::now())).unwrap();
+            let pull = serde_json::from_value(pull_json(8)).unwrap();
+            write(
+                EntryWithMetadata::Issue(IssueWithMetadata::new(issue, vec![])),
+                dir.path().to_path_buf(),
+            )
+            .unwrap();
+            write(
+                EntryWithMetadata::Pull(PullWithMetadata::new(pull, vec![], vec![])),
+                dir.path().to_path_buf(),
+            )
+            .unwrap();
+
+            let issue = read_json(dir.path().join("issues/7.json"));
+            assert_eq!(issue["type"], "issue");
+            assert_eq!(issue["issue"]["number"], 7);
+            let pull = read_json(dir.path().join("pulls/8.json"));
+            assert_eq!(pull["type"], "pull");
+            assert_eq!(pull["pull"]["number"], 8);
+        }
+
+        #[test]
+        fn writing_without_the_directories_fails() {
+            let dir = TempDir::new().unwrap();
+            let issue = serde_json::from_value(issue_json(7, false, Utc::now())).unwrap();
+            let result = write(
+                EntryWithMetadata::Issue(IssueWithMetadata::new(issue, vec![])),
+                dir.path().to_path_buf(),
+            );
+            assert!(matches!(result, Err(WriteError::IoError(_))));
+        }
+
+        #[test]
+        fn the_state_is_read_back_as_written() {
+            let dir = TempDir::new().unwrap();
+            let start = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+            write_backup_state(start, &[1, 3], &[2], dir.path().to_path_buf()).unwrap();
+
+            let state = load_backup_state(dir.path().to_path_buf()).unwrap();
+            assert_eq!(state.version, STATE_VERSION);
+            assert_eq!(state.last_backup, start);
+            assert_eq!(&*state.failed_issues, &[1, 3]);
+            assert_eq!(&*state.failed_pulls, &[2]);
+        }
+
+        #[test]
+        fn writing_the_state_to_a_missing_directory_fails() {
+            let dir = TempDir::new().unwrap();
+            let result = write_backup_state(Utc::now(), &[], &[], dir.path().join("missing"));
+            assert!(matches!(result, Err(WriteError::IoError(_))));
+        }
+
+        fn load(contents: &str) -> Option<BackupState<'static>> {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(STATE_FILE), contents).unwrap();
+            load_backup_state(dir.path().to_path_buf())
+        }
+
+        #[test]
+        fn a_version_1_state_is_read() {
+            let state = load(r#"{"version": 1, "last_backup": "2026-12-01T10:00:00Z"}"#).unwrap();
+            assert_eq!(state.version, 1);
+            assert!(state.failed_issues.is_empty());
+        }
+
+        #[test]
+        fn a_state_that_cannot_be_used_means_a_full_backup() {
+            assert!(load(r#"{"version": 3, "last_backup": "2026-12-01T10:00:00Z"}"#).is_none());
+            assert!(load(r#"{"version": 0, "last_backup": "2026-12-01T10:00:00Z"}"#).is_none());
+            assert!(load("not json").is_none());
+            assert!(load_backup_state(TempDir::new().unwrap().path().to_path_buf()).is_none());
+        }
+
+        fn args(token: Option<&str>, token_file: Option<PathBuf>) -> Args {
+            Args {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                personal_access_token: token.map(str::to_string),
+                personal_access_token_file: token_file,
+                destination: PathBuf::from("d"),
+            }
+        }
+
+        #[test]
+        fn the_token_comes_from_the_command_line_or_a_file() {
+            assert_eq!(
+                personal_access_token(args(Some("tok"), None)).as_deref(),
+                Some("tok")
+            );
+
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("pat.sec");
+            fs::write(&file, "  ghp_secret\n").unwrap();
+            assert_eq!(
+                personal_access_token(args(None, Some(file))).as_deref(),
+                Some("ghp_secret")
+            );
+
+            assert_eq!(
+                personal_access_token(args(None, Some(dir.path().join("missing")))),
+                None
+            );
+            assert_eq!(personal_access_token(args(None, None)), None);
+        }
     }
 }

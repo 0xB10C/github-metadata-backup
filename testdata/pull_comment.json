@@ -1,0 +1,72 @@
+{
+  "url": "https://api.github.com/repos/0xB10C/github-metadata-backup/pulls/comments/2509329823",
+  "pull_request_review_id": 3441635773,
+  "id": 2509329823,
+  "node_id": "PRRC_kwDOJshTx86VkVWf",
+  "diff_hunk": "@@ -594,22 +697,74 @@ async fn main() -> ExitCode {\n         }\n     }\n \n-    if task.await.is_ok() {\n-        // only write state file if we actually wrote anything\n-        if written_anything {\n-            if let Err(e) = write_backup_state(start_time, args.destination.clone()) {\n+    match (task.await, written_anything) {\n+        // There was an error preventing us from loading any issues or\n+        // PRs, exit with `API_ERROR`:\n+        (Ok(Err(e)), _) => {\n+            error!(\"Error loading issues and pulls: {}\", e);\n+            ExitCode::from(EXIT_API_ERROR)\n+        }\n+\n+        // Some state was written:\n+        (\n+            Ok(Ok(FetchResult {\n+                failed_issues,\n+                failed_pulls,\n+            })),\n+            true,\n+        ) => {\n+            if let Err(e) = write_backup_state(\n+                start_time,\n+                &failed_issues,\n+                &failed_pulls,\n+                args.destination.clone(),\n+            ) {\n                 error!(\n                     \"Failed to write {} to {}: {}\",\n                     STATE_FILE,\n                     args.destination.clone().display(),\n                     e\n                 );\n-                return ExitCode::from(EXIT_WRITING);\n+\n+                ExitCode::from(EXIT_WRITING)\n+            } else if !failed_issues.is_empty() || !failed_pulls.is_empty() {\n+                // There were errors fetching at least some issues or\n+                // PRs, exit with `API_ERROR`:\n+                warn!(\n+                    \"Failed to fetch the following issues and PRs: {:?}\",\n+                    failed_issues.iter().chain(failed_pulls.iter())\n+                );\n+                ExitCode::from(EXIT_API_ERROR)\n+            } else {\n+                ExitCode::SUCCESS\n             }\n         }\n-    } else {\n-        return ExitCode::from(EXIT_API_ERROR);\n-    }\n \n-    ExitCode::SUCCESS\n+        // No updated issues or PRs were written:\n+        (\n+            Ok(Ok(FetchResult {\n+                failed_issues,\n+                failed_pulls,\n+            })),\n+            false,\n+        ) => {\n+            if !failed_issues.is_empty() || !failed_pulls.is_empty() {\n+                // There were errors fetching at least some issues or\n+                // PRs, exit with `API_ERROR`:\n+                warn!(\n+                    \"Failed to fetch the following issues and PRs: {:?}\",\n+                    failed_issues.iter().chain(failed_pulls.iter())\n+                );",
+  "path": "src/main.rs",
+  "commit_id": "2f8ff95b8249db6e71da8a7c7870917aaa4fd6d9",
+  "original_commit_id": "2f8ff95b8249db6e71da8a7c7870917aaa4fd6d9",
+  "user": {
+    "login": "0xB10C",
+    "id": 19157360,
+    "node_id": "MDQ6VXNlcjE5MTU3MzYw",
+    "avatar_url": "https://avatars.githubusercontent.com/u/19157360?v=4",
+    "gravatar_id": "",
+    "url": "https://api.github.com/users/0xB10C",
+    "html_url": "https://github.com/0xB10C",
+    "followers_url": "https://api.github.com/users/0xB10C/followers",
+    "following_url": "https://api.github.com/users/0xB10C/following{/other_user}",
+    "gists_url": "https://api.github.com/users/0xB10C/gists{/gist_id}",
+    "starred_url": "https://api.github.com/users/0xB10C/starred{/owner}{/repo}",
+    "subscriptions_url": "https://api.github.com/users/0xB10C/subscriptions",
+    "organizations_url": "https://api.github.com/users/0xB10C/orgs",
+    "repos_url": "https://api.github.com/users/0xB10C/repos",
+    "events_url": "https://api.github.com/users/0xB10C/events{/privacy}",
+    "received_events_url": "https://api.github.com/users/0xB10C/received_events",
+    "type": "User",
+    "user_view_type": "public",
+    "site_admin": false
+  },
+  "body": "This prints something like: `Failed to fetch the following issues and PRs: Chain { a: Some(Iter([4410])), b: Some(Iter([4661, 4602, 4660])) }`. \n\nI think that could be cleaner by saying something like `failed issues: 4410` and `failed PRs 4661, 4602, 4660` directly. ",
+  "created_at": "2025-11-10T08:43:51Z",
+  "updated_at": "2025-11-10T08:51:47Z",
+  "html_url": "https://github.com/0xB10C/github-metadata-backup/pull/11#discussion_r2509329823",
+  "pull_request_url": "https://api.github.com/repos/0xB10C/github-metadata-backup/pulls/11",
+  "_links": {
+    "self": {
+      "href": "https://api.github.com/repos/0xB10C/github-metadata-backup/pulls/comments/2509329823"
+    },
+    "html": {
+      "href": "https://github.com/0xB10C/github-metadata-backup/pull/11#discussion_r2509329823"
+    },
+    "pull_request": {
+      "href": "https://api.github.com/repos/0xB10C/github-metadata-backup/pulls/11"
+    }
+  },
+  "reactions": {
+    "url": "https://api.github.com/repos/0xB10C/github-metadata-backup/pulls/comments/2509329823/reactions",
+    "total_count": 0,
+    "+1": 0,
+    "-1": 0,
+    "laugh": 0,
+    "hooray": 0,
+    "confused": 0,
+    "heart": 0,
+    "rocket": 0,
+    "eyes": 0
+  },
+  "start_line": null,
+  "original_start_line": 754,
+  "start_side": "RIGHT",
+  "line": null,
+  "original_line": 757,
+  "side": "RIGHT",
+  "author_association": "OWNER",
+  "original_position": 355,
+  "position": 1,
+  "subject_type": "line",
+  "is_copilot_code_review": false,
+  "copilot_code_review_severity": null,
+  "copilot_code_review_sources": []
+}
