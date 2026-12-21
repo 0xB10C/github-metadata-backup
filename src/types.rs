@@ -167,26 +167,14 @@ pub struct BackupState<'a> {
     pub version: u32,
     /// UTC Unix timestamp when the last backup was completed.
     pub last_backup: DateTime<Utc>,
+    // Both failed lists default to empty, because state version 1 files
+    // don't have them.
     /// Failed issues on last run, to be retried.
-    #[serde(default = "failed_issues_default")]
+    #[serde(default)]
     pub failed_issues: Cow<'a, [u64]>,
     /// Failed pull requests on last run, to be retried.
-    // Serde default value provided for compatibility / upgrade path
-    // from state version 1.
-    #[serde(default = "failed_pulls_default")]
+    #[serde(default)]
     pub failed_pulls: Cow<'a, [u64]>,
-}
-
-// Serde default value generator provided for compatibility / upgrade
-// path from state version 1.
-fn failed_issues_default() -> Cow<'static, [u64]> {
-    Cow::Borrowed(&[])
-}
-
-// Serde default value generator provided for compatibility / upgrade
-// path from state version 1.
-fn failed_pulls_default() -> Cow<'static, [u64]> {
-    Cow::Borrowed(&[])
 }
 
 #[cfg(test)]
