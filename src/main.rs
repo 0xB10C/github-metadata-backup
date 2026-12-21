@@ -688,6 +688,61 @@ fn failed_issues_pulls_message(failed_issues: &[u64], failed_pulls: &[u64]) -> S
     format!("Failed to fetch {}", failed.join(" and "))
 }
 
+/// Once the issues and PRs are fetched and written, writes the state for the
+/// next run and returns the exit code. `written_anything` is whether any
+/// issue or PR was written.
+fn finish(
+    fetched: Result<FetchResult, octocrab::Error>,
+    written_anything: bool,
+    start_time: DateTime<Utc>,
+    destination: PathBuf,
+) -> u8 {
+    let FetchResult {
+        failed_issues,
+        failed_pulls,
+    } = match fetched {
+        Ok(result) => result,
+        Err(e) => {
+            // There was an error preventing us from loading any issues or
+            // PRs, exit with `API_ERROR`:
+            error!("Error loading issues and pulls: {}", e);
+            return EXIT_API_ERROR;
+        }
+    };
+
+    // Without anything written, there is no new state to write.
+    if written_anything {
+        if let Err(e) = write_backup_state(
+            start_time,
+            &failed_issues,
+            &failed_pulls,
+            destination.clone(),
+        ) {
+            error!(
+                "Failed to write {} to {}: {}",
+                STATE_FILE,
+                destination.display(),
+                e
+            );
+            return EXIT_WRITING;
+        }
+    }
+
+    if !failed_issues.is_empty() || !failed_pulls.is_empty() {
+        // There were errors fetching at least some issues or PRs, exit with
+        // `API_ERROR`:
+        warn!(
+            "{}",
+            failed_issues_pulls_message(&failed_issues, &failed_pulls)
+        );
+        return EXIT_API_ERROR;
+    }
+    if !written_anything {
+        info!("No updated issues or pull requests to save.");
+    }
+    0
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
@@ -773,72 +828,14 @@ async fn main() -> ExitCode {
         }
     }
 
-    match (task.await, written_anything) {
-        // There was an error preventing us from loading any issues or
-        // PRs, exit with `API_ERROR`:
-        (Ok(Err(e)), _) => {
-            error!("Error loading issues and pulls: {}", e);
-            ExitCode::from(EXIT_API_ERROR)
-        }
-
-        // Some state was written:
-        (
-            Ok(Ok(FetchResult {
-                failed_issues,
-                failed_pulls,
-            })),
-            true,
-        ) => {
-            if let Err(e) = write_backup_state(
-                start_time,
-                &failed_issues,
-                &failed_pulls,
-                args.destination.clone(),
-            ) {
-                error!(
-                    "Failed to write {} to {}: {}",
-                    STATE_FILE,
-                    args.destination.clone().display(),
-                    e
-                );
-
-                ExitCode::from(EXIT_WRITING)
-            } else if !failed_issues.is_empty() || !failed_pulls.is_empty() {
-                // There were errors fetching at least some issues or
-                // PRs, exit with `API_ERROR`:
-                warn!(
-                    "{}",
-                    failed_issues_pulls_message(&failed_issues, &failed_pulls)
-                );
-                ExitCode::from(EXIT_API_ERROR)
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-
-        // No updated issues or PRs were written:
-        (
-            Ok(Ok(FetchResult {
-                failed_issues,
-                failed_pulls,
-            })),
-            false,
-        ) => {
-            if !failed_issues.is_empty() || !failed_pulls.is_empty() {
-                // There were errors fetching at least some issues or
-                // PRs, exit with `API_ERROR`:
-                warn!(
-                    "{}",
-                    failed_issues_pulls_message(&failed_issues, &failed_pulls)
-                );
-                ExitCode::from(EXIT_API_ERROR)
-            } else {
-                info!("No updated issues or pull requests to save.");
-                ExitCode::SUCCESS
-            }
-        }
-
-        (Err(join_error), _) => {
+    match task.await {
+        Ok(fetched) => ExitCode::from(finish(
+            fetched,
+            written_anything,
+            start_time,
+            args.destination,
+        )),
+        Err(join_error) => {
             error!("Failed to join task: {:?}", join_error);
             ExitCode::from(EXIT_INTERNAL_ERROR)
         }
@@ -1318,5 +1315,119 @@ mod tests {
             failed_issues_pulls_message(&[], &[5, 6]),
             "Failed to fetch PRs 5, 6"
         );
+    }
+
+    mod finishing {
+        use super::*;
+        use crate::fake_github::*;
+        use tempfile::TempDir;
+
+        fn fetched(
+            failed_issues: Vec<u64>,
+            failed_pulls: Vec<u64>,
+        ) -> Result<FetchResult, octocrab::Error> {
+            Ok(FetchResult {
+                failed_issues,
+                failed_pulls,
+            })
+        }
+
+        fn start_time() -> DateTime<Utc> {
+            Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap()
+        }
+
+        fn state_in(dir: &TempDir) -> Option<BackupState<'static>> {
+            load_backup_state(dir.path().to_path_buf())
+        }
+
+        #[test]
+        fn a_backup_without_failures_writes_the_state_and_succeeds() {
+            let dir = TempDir::new().unwrap();
+            let code = finish(
+                fetched(vec![], vec![]),
+                true,
+                start_time(),
+                dir.path().into(),
+            );
+            assert_eq!(code, 0);
+            let state = state_in(&dir).unwrap();
+            assert_eq!(state.last_backup, start_time());
+            assert!(state.failed_issues.is_empty());
+            assert!(state.failed_pulls.is_empty());
+        }
+
+        #[test]
+        fn failures_are_written_to_the_state_and_exit_with_an_api_error() {
+            for (issues, pulls) in [(vec![1], vec![]), (vec![], vec![2]), (vec![1], vec![2])] {
+                let dir = TempDir::new().unwrap();
+                let code = finish(
+                    fetched(issues.clone(), pulls.clone()),
+                    true,
+                    start_time(),
+                    dir.path().into(),
+                );
+                assert_eq!(code, EXIT_API_ERROR);
+                let state = state_in(&dir).unwrap();
+                assert_eq!(&*state.failed_issues, &issues[..]);
+                assert_eq!(&*state.failed_pulls, &pulls[..]);
+            }
+        }
+
+        #[test]
+        fn nothing_written_leaves_the_state_alone() {
+            let dir = TempDir::new().unwrap();
+            assert_eq!(
+                finish(
+                    fetched(vec![], vec![]),
+                    false,
+                    start_time(),
+                    dir.path().into()
+                ),
+                0
+            );
+            assert!(state_in(&dir).is_none());
+
+            for (issues, pulls) in [(vec![1], vec![]), (vec![], vec![2])] {
+                let code = finish(
+                    fetched(issues, pulls),
+                    false,
+                    start_time(),
+                    dir.path().into(),
+                );
+                assert_eq!(code, EXIT_API_ERROR);
+                assert!(state_in(&dir).is_none());
+            }
+        }
+
+        #[test]
+        fn a_state_that_cannot_be_written_exits_with_a_write_error() {
+            let dir = TempDir::new().unwrap();
+            let missing = dir.path().join("missing");
+            assert_eq!(
+                finish(fetched(vec![], vec![]), true, start_time(), missing.clone()),
+                EXIT_WRITING
+            );
+            assert_eq!(
+                finish(fetched(vec![1], vec![]), true, start_time(), missing),
+                EXIT_WRITING
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_issue_list_exits_with_an_api_error_and_leaves_the_state_alone() {
+            let github = FakeGitHub::start().await;
+            github.fail(format!("/repos/{OWNER}/{REPO}/issues"), 2);
+            let (sender, _receiver) = mpsc::channel(1);
+            let result =
+                get_issues_and_pulls(sender, None, OWNER.to_string(), REPO.to_string()).await;
+            assert!(result.is_err());
+
+            let dir = TempDir::new().unwrap();
+            assert_eq!(
+                finish(result, true, start_time(), dir.path().into()),
+                EXIT_API_ERROR
+            );
+            assert!(state_in(&dir).is_none());
+        }
     }
 }
