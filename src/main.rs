@@ -6,6 +6,7 @@ use log::{debug, error, info, warn};
 use octocrab::models::{issues, pulls};
 use octocrab::Page;
 use octocrab::{models, params};
+use serde::Deserialize;
 use std::borrow::Cow;
 use std::fs;
 use std::fs::File;
@@ -160,6 +161,13 @@ async fn get_pull_comments(
     Ok(comments)
 }
 
+/// Fetches one page of an issue's or pull request's timeline as raw JSON.
+///
+/// This is the same request octocrab's `list_timeline_events()` makes, but
+/// that one deserializes the whole page into `TimelineEvent`s at once, so a
+/// single event of a type octocrab doesn't know yet fails the page and with it
+/// the whole issue or pull request. Getting the raw JSON lets
+/// `parse_timeline_events()` handle each event on its own.
 #[async_recursion]
 async fn get_timeline_page(
     number: u64,
@@ -167,15 +175,10 @@ async fn get_timeline_page(
     owner: String,
     repo: String,
     attempt: u8,
-) -> octocrab::Result<Page<octocrab::models::timelines::TimelineEvent>> {
-    match octocrab::instance()
-        .issues(owner.clone(), repo.clone())
-        .list_timeline_events(number)
-        .per_page(MAX_PER_PAGE)
-        .page(page)
-        .send()
-        .await
-    {
+) -> octocrab::Result<Page<serde_json::Value>> {
+    let route = format!("/repos/{owner}/{repo}/issues/{number}/timeline");
+    let parameters = [("per_page", u32::from(MAX_PER_PAGE)), ("page", page)];
+    match octocrab::instance().get(route, Some(&parameters)).await {
         Ok(p) => Ok(p),
         Err(e) => {
             match e {
@@ -193,17 +196,49 @@ async fn get_timeline_page(
     }
 }
 
+/// Parses raw timeline events into octocrab's `TimelineEvent`s, one by one.
+///
+/// An event that doesn't parse, typically because GitHub added a new event
+/// type that octocrab doesn't know yet, is skipped with a warning instead of
+/// failing the whole issue or pull request. A `SkippedEvent` takes its place,
+/// so readers of the backup can see that it is missing. Events that parse are
+/// serialized exactly as before. Newer event types show up once octocrab
+/// supports them.
+fn parse_timeline_events(raw_events: Vec<serde_json::Value>, number: u64) -> Vec<TimelineEntry> {
+    raw_events
+        .into_iter()
+        .map(
+            |raw_event| match models::timelines::TimelineEvent::deserialize(&raw_event) {
+                Ok(event) => TimelineEntry::Event(event),
+                Err(e) => {
+                    let skipped = SkippedEvent::from_raw(&raw_event);
+                    warn!(
+                        "Skipping timeline event of type '{}' on #{}: could not parse it: {}",
+                        skipped
+                            .skipped_event
+                            .as_deref()
+                            .unwrap_or("<no event type>"),
+                        number,
+                        e
+                    );
+                    TimelineEntry::Skipped(skipped)
+                }
+            },
+        )
+        .collect()
+}
+
 async fn get_timeline(
     number: u64,
     owner: String,
     repo: String,
-) -> Result<Vec<models::timelines::TimelineEvent>, octocrab::Error> {
-    let mut events = Vec::<models::timelines::TimelineEvent>::new();
+) -> Result<Vec<TimelineEntry>, octocrab::Error> {
+    let mut events = Vec::<TimelineEntry>::new();
 
     for page in 1..u32::MAX {
         match get_timeline_page(number, page, owner.clone(), repo.clone(), 0).await {
             Ok(mut events_page) => {
-                events.append(&mut events_page.take_items());
+                events.append(&mut parse_timeline_events(events_page.take_items(), number));
 
                 debug!(
                     "loaded {} events for issue {} in {}:{}",
@@ -774,5 +809,81 @@ async fn main() -> ExitCode {
             error!("Failed to join task: {:?}", join_error);
             ExitCode::from(EXIT_INTERNAL_ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octocrab::models::Event;
+    use serde_json::json;
+
+    /// An event type GitHub doesn't send, so octocrab won't learn it either.
+    const UNKNOWN_EVENT: &str = "github_metadata_backup_test_unknown_event";
+
+    /// The event types of parsed entries, and None for skipped ones.
+    fn event_types(entries: &[TimelineEntry]) -> Vec<Option<Event>> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                TimelineEntry::Event(e) => Some(e.event.clone()),
+                TimelineEntry::Skipped(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unknown_event_types_are_replaced_by_a_skipped_event() {
+        let raw = vec![
+            json!({"event": "labeled", "label": {"name": "Bug", "color": "ff0000"}}),
+            json!({"event": UNKNOWN_EVENT, "id": 7, "actor": null,
+                   "created_at": "2026-12-01T10:00:00Z"}),
+            json!({"event": "closed", "state_reason": null}),
+        ];
+        let entries = parse_timeline_events(raw, 1992);
+        assert_eq!(
+            event_types(&entries),
+            vec![Some(Event::Labeled), None, Some(Event::Closed)]
+        );
+        assert_eq!(
+            serde_json::to_value(&entries[1]).unwrap(),
+            json!({"event": "github-metadata-backup:skipped", "skipped_event": UNKNOWN_EVENT,
+                   "id": 7, "created_at": "2026-12-01T10:00:00Z"})
+        );
+    }
+
+    #[test]
+    fn events_without_a_type_are_replaced_by_a_skipped_event() {
+        let raw = vec![json!({"id": 1}), json!({"event": "merged"})];
+        let entries = parse_timeline_events(raw, 1);
+        assert_eq!(event_types(&entries), vec![None, Some(Event::Merged)]);
+        assert_eq!(
+            serde_json::to_value(&entries[0]).unwrap(),
+            json!({"event": "github-metadata-backup:skipped", "id": 1})
+        );
+    }
+
+    #[test]
+    fn parsed_events_serialize_like_the_typed_route() {
+        // Events that parse must be written exactly as before, so downstream
+        // readers of the backups see no format change.
+        let raw = vec![
+            json!({"event": "reviewed", "id": 5, "body": null, "state": "approved",
+                   "user": {"login": "a", "id": 1, "node_id": "n", "avatar_url": "https://a/a",
+                            "gravatar_id": "", "url": "https://a/u", "html_url": "https://a/h",
+                            "followers_url": "https://a/f", "following_url": "https://a/f{/o}",
+                            "gists_url": "https://a/g{/g}", "starred_url": "https://a/s{/o}{/r}",
+                            "subscriptions_url": "https://a/s", "organizations_url": "https://a/o",
+                            "repos_url": "https://a/r", "events_url": "https://a/e{/p}",
+                            "received_events_url": "https://a/re", "type": "User",
+                            "site_admin": false}}),
+            json!({"event": "merged", "id": 6, "commit_id": null}),
+        ];
+        let typed: Vec<models::timelines::TimelineEvent> =
+            serde_json::from_value(serde_json::Value::Array(raw.clone())).unwrap();
+        assert_eq!(
+            serde_json::to_string(&parse_timeline_events(raw, 1)).unwrap(),
+            serde_json::to_string(&typed).unwrap()
+        );
     }
 }
