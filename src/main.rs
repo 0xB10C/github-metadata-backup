@@ -403,7 +403,7 @@ async fn get_issue(
     number: u64,
     owner: String,
     repo: String,
-) -> Result<EntryWithMetadata, octocrab::Error> {
+) -> Result<Option<EntryWithMetadata>, octocrab::Error> {
     let issue = if let Some(issue) = issue {
         // Issue has already been fetched as part of the pagination:
         issue
@@ -417,6 +417,16 @@ async fn get_issue(
             }
         }
     };
+    // GitHub redirects requests for an issue that was transferred to another
+    // repository to where it is now, and there it has another number. Written
+    // to the backup, it would replace the issue of that number in this one.
+    if issue.number != number {
+        warn!(
+            "Issue #{} was transferred to {} as #{}, not backing it up",
+            number, issue.repository_url, issue.number
+        );
+        return Ok(None);
+    }
 
     let events_future = get_timeline(number, owner.clone(), repo.clone());
 
@@ -428,9 +438,9 @@ async fn get_issue(
         }
     };
 
-    Ok(EntryWithMetadata::Issue(IssueWithMetadata::new(
+    Ok(Some(EntryWithMetadata::Issue(IssueWithMetadata::new(
         issue, events,
-    )))
+    ))))
 }
 
 struct FetchResult {
@@ -485,10 +495,11 @@ async fn fetch_entry(
     match entry {
         EntryType::Issue(issue_number, issue_opt) => {
             match get_issue(issue_opt, issue_number, owner.to_string(), repo.to_string()).await {
-                Ok(issue) => {
+                Ok(Some(issue)) => {
                     sender.send(issue).await.unwrap();
                     counts.loaded_issues += 1;
                 }
+                Ok(None) => {}
                 Err(e) if is_retry && is_gone(&e) => {
                     warn!("Issue #{} is gone, not retrying it: {}", issue_number, e);
                 }
@@ -1766,6 +1777,20 @@ mod tests {
             assert_eq!(result.failed_pulls, Vec::<u64>::new());
             // So the state is written without them, though nothing else is.
             assert!(result.failed_changed);
+        }
+
+        #[tokio::test]
+        async fn what_failed_last_run_and_was_transferred_since_is_not_written() {
+            let github = FakeGitHub::start().await;
+            // #5 is transferred to another repository, where it is #7. This
+            // repository has a #7 of its own.
+            github.add_issues([5, 7]);
+            github.transfer(5, 7);
+
+            let (written, result) = retry(vec![5], vec![]).await;
+            let written: Vec<String> = written.iter().map(|e| e.to_string()).collect();
+            assert_eq!(written, Vec::<String>::new());
+            assert_eq!(result.failed_issues, Vec::<u64>::new());
         }
     }
 }
