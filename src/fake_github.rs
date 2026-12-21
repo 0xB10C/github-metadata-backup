@@ -38,6 +38,8 @@ struct State {
     /// The `remaining` of the next answers to /rate_limit, then 5000.
     rate_limit_remaining: Vec<usize>,
     rate_limit_reset: u64,
+    /// How far GitHub's clock is ahead of ours, or behind if negative.
+    clock_offset: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +135,12 @@ impl FakeGitHub {
         state.rate_limit_reset = reset;
     }
 
-    /// Updates `updated` right now, as soon as the timeline of `fetched` is
+    /// Sets GitHub's clock `offset` ahead of ours, or behind if negative.
+    pub fn set_clock_offset(&self, offset: Duration) {
+        self.state().clock_offset = offset;
+    }
+
+    /// Updates `updated` right now, by GitHub's clock, as soon as the timeline of `fetched` is
     /// requested.
     pub fn update_when_fetched(&self, fetched: u64, updated: u64) {
         self.state().updates.insert(fetched, updated);
@@ -286,7 +293,8 @@ impl Respond for Responder {
             ["issues", number, "timeline"] => {
                 let number: u64 = number.parse().unwrap();
                 if let Some(updated) = state.updates.remove(&number) {
-                    state.entries.get_mut(&updated).unwrap().updated_at = Utc::now();
+                    let now = Utc::now() + state.clock_offset;
+                    state.entries.get_mut(&updated).unwrap().updated_at = now;
                 }
                 let events = state.timelines.get(&number).cloned().unwrap_or_default();
                 self.page(&path, &query, events)
