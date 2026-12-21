@@ -13,6 +13,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 pub const OWNER: &str = "owner";
 pub const REPO: &str = "repo";
+/// Where transferred issues end up.
+pub const OTHER_REPO: &str = "other";
 
 /// Only one test at a time can talk to a fake GitHub: octocrab's instance,
 /// which the backup uses, is global.
@@ -42,6 +44,8 @@ struct State {
     clock_offset: Duration,
     /// Deleted issues and pull requests, which GitHub answers with 410 Gone.
     deleted: HashSet<u64>,
+    /// Issues transferred to OTHER_REPO, by their number here and there.
+    transferred: HashMap<u64, u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +129,14 @@ impl FakeGitHub {
         let mut state = self.state();
         state.entries.remove(&number);
         state.deleted.insert(number);
+    }
+
+    /// Transfers an issue to OTHER_REPO, where it is `new_number`. GitHub
+    /// redirects requests for it there.
+    pub fn transfer(&self, number: u64, new_number: u64) {
+        let mut state = self.state();
+        state.entries.remove(&number);
+        state.transferred.insert(number, new_number);
     }
 
     pub fn set_comments(&self, number: u64, comments: Vec<Value>) {
@@ -270,6 +282,21 @@ impl Respond for Responder {
                 .set_body_json(json!({"resources": {"core": rate, "search": rate}, "rate": rate}));
         }
 
+        if let Some(rest) = path.strip_prefix(&format!("/repos/{OWNER}/{OTHER_REPO}/issues/")) {
+            let parts: Vec<&str> = rest.split('/').collect();
+            return match parts[..] {
+                [number] => {
+                    let number: u64 = number.parse().unwrap();
+                    let mut issue = issue_json(number, false, Utc::now());
+                    issue["repository_url"] =
+                        json!(format!("https://api.github.com/repos/{OWNER}/{OTHER_REPO}"));
+                    ResponseTemplate::new(200).set_body_json(issue)
+                }
+                [_, "timeline"] => ResponseTemplate::new(200).set_body_json(json!([])),
+                _ => not_found(),
+            };
+        }
+
         let repo = format!("/repos/{OWNER}/{REPO}/");
         let Some(rest) = path.strip_prefix(&repo) else {
             return not_found();
@@ -280,6 +307,16 @@ impl Respond for Responder {
             if state.deleted.contains(&number) {
                 return ResponseTemplate::new(410)
                     .set_body_json(json!({"message": "This issue was deleted"}));
+            }
+            if let Some(new_number) = state.transferred.get(&number) {
+                let mut moved = format!("/repos/{OWNER}/{OTHER_REPO}/issues/{new_number}");
+                if parts.len() > 2 {
+                    moved = format!("{moved}/{}", parts[2..].join("/"));
+                }
+                let url = format!("{}{}", self.base, moved);
+                return ResponseTemplate::new(301)
+                    .insert_header("Location", url.as_str())
+                    .set_body_json(json!({"message": "Moved Permanently", "url": url}));
             }
         }
         match parts[..] {
