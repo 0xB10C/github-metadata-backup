@@ -72,16 +72,63 @@ impl fmt::Display for EntryWithMetadata {
     }
 }
 
+/// The `event` of a timeline entry that stands in for an event that was
+/// skipped. GitHub's event types are plain words, so the colon keeps this one
+/// from ever being mistaken for an event GitHub sends.
+pub const SKIPPED_EVENT: &str = "github-metadata-backup:skipped";
+
+/// One entry of an issue's or pull request's timeline, as written to the backup.
+#[derive(Serialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum TimelineEntry {
+    /// An event octocrab could parse, written exactly as octocrab serializes it.
+    Event(timelines::TimelineEvent),
+    /// An event octocrab could not parse, typically of a type it doesn't know yet.
+    Skipped(SkippedEvent),
+}
+
+/// Stands in for a timeline event that could not be parsed, so a reader of the
+/// backup can tell that the timeline is missing an event, and which.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct SkippedEvent {
+    /// Always `SKIPPED_EVENT`.
+    pub event: &'static str,
+    /// The `event` GitHub sent, if it sent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_event: Option<String>,
+    /// The `id` of the skipped event, if it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<serde_json::Value>,
+    /// The `created_at` of the skipped event, if it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<serde_json::Value>,
+}
+
+impl SkippedEvent {
+    pub fn from_raw(raw_event: &serde_json::Value) -> Self {
+        let field = |name| raw_event.get(name).filter(|v| !v.is_null()).cloned();
+        Self {
+            event: SKIPPED_EVENT,
+            skipped_event: raw_event
+                .get("event")
+                .and_then(|e| e.as_str())
+                .map(str::to_string),
+            id: field("id"),
+            created_at: field("created_at"),
+        }
+    }
+}
+
 /// A GitHub Issue with metadata. Can be serialized.
 #[derive(Serialize, Debug, Clone)]
 pub struct IssueWithMetadata {
     pub r#type: String,
     pub issue: issues::Issue,
-    pub events: Vec<timelines::TimelineEvent>,
+    pub events: Vec<TimelineEntry>,
 }
 
 impl IssueWithMetadata {
-    pub fn new(issue: issues::Issue, events: Vec<timelines::TimelineEvent>) -> Self {
+    pub fn new(issue: issues::Issue, events: Vec<TimelineEntry>) -> Self {
         Self {
             r#type: "issue".to_string(),
             issue,
@@ -95,14 +142,14 @@ impl IssueWithMetadata {
 pub struct PullWithMetadata {
     pub r#type: String,
     pub pull: pulls::PullRequest,
-    pub events: Vec<timelines::TimelineEvent>,
+    pub events: Vec<TimelineEntry>,
     pub comments: Vec<pulls::Comment>,
 }
 
 impl PullWithMetadata {
     pub fn new(
         pull: pulls::PullRequest,
-        events: Vec<timelines::TimelineEvent>,
+        events: Vec<TimelineEntry>,
         comments: Vec<pulls::Comment>,
     ) -> Self {
         Self {
